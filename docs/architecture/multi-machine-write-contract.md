@@ -15,7 +15,7 @@ describen aquella base, no la actual. La [baseline de dominio](../domain/rentals
 y la sección siguiente permiten distinguir lo implementado de lo propuesto.
 Primero se termina y estabiliza Django; esta secuencia no inicia .NET.
 
-## 2. Baseline implementada y límites comprobables
+## 2. Baseline del Prompt 029 y límites de esa versión
 
 | Hecho actual | Evidencia concreta | Límite para pluralidad |
 |---|---|---|
@@ -250,7 +250,7 @@ legacy válidos; las nuevas capturas N=1 mantienen la protección de snapshot.
 
 ## 6. Matriz de compatibilidad y protecciones necesarias
 
-Todas las protecciones siguientes son trabajo futuro, no garantías ya existentes.
+La matriz describe los requisitos del diseño 029. La sección 12 recoge la contención implementada en el 032.
 «Antes de exposición» incluye cualquier consumidor conectado a una base que
 contenga las nuevas altas, aunque no invoque su ruta de creación.
 
@@ -409,3 +409,20 @@ Solo los tests usan el escritor. No hay endpoint, flag nuevo ni uso operacional.
 Antes de exponerlo siguen pendientes las protecciones API/Admin y las
 adaptaciones de lectores y operaciones legacy de la sección 6. La atomicidad
 no garantiza disponibilidad, exclusividad concurrente ni idempotencia.
+
+## 12. Contención de consumidores singulares (Prompt 032)
+
+| Superficie | Comportamiento ante datos incompatibles |
+|---|---|
+| Alta singular de arriendo u OT | Campos exclusivos del contrato plural producen 400. La reutilización de una cabecera protegida produce 409 antes de resolver cliente u obra. |
+| Cabecera y OT | PUT/PATCH, reasignación de OT, borrado de OT y emisión quedan bloqueados. RETI se detiene antes de crear documentos o cambiar estados. |
+| Lecturas de arriendos y OT | El lector singular responde 409. La representación diagnóstica de arriendos con sombra conserva las participaciones y la advertencia de cobertura. |
+| Maquinaria, historial, estado de arriendos y bodega | Se examinan cabeceras e ítems pertinentes antes de proyectar ubicación, documentos o disponibilidad. Una consulta afectada devuelve 409, incluso para maquinaria adicional. |
+| Admin | Las cabeceras y OT incompatibles quedan en consulta. Se rechaza adjuntar otra OT. Las listas señalan incompatibilidad y se bloquea la navegación de inlines singulares afectados. |
+| Documentos y sombra | Se mantienen la consulta documental de cabecera y el diagnóstico por maquinaria con sus permisos existentes. |
+
+La detección cuenta ítems persistidos, incluye FK nula o discrepante y reconoce
+la captura N=1 por el par de IDs enlazado al ítem de esa cabecera. Los bloqueos
+operativos usan el código `multi_machine_not_supported` independientemente de
+los flags. El escritor del 031 continúa aislado y la disponibilidad concurrente,
+la autoridad operativa por ítem y la exposición de una ruta plural siguen pendientes.

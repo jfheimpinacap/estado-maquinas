@@ -144,19 +144,19 @@ class MachineryShadowParticipationsTests(TestCase):
         Documento.objects.create(arriendo=legacy, tipo="GD", numero="P027", fecha_emision="2026-10-01")
         urls = ("/maquinarias", f"/maquinarias/{self.machine.pk}",
                 f"/maquinarias/{self.machine.pk}/historial")
-        before = [self.client.get(url).json() for url in urls]
-        self.assertEqual(len(before[2]), 1)
-        self.assertEqual(before[2][0]["documento"], "Guía de despacho P027")
-        self.assertEqual(set(before[2][0]), {"documento", "fecha_inicio", "fecha_termino", "obra"})
+        for flag in (False, True):
+            with override_settings(ENABLE_ARRIENDO_ITEM_SHADOW_READ=flag):
+                for url in urls:
+                    response = self.client.get(url)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.data["code"], "multi_machine_not_supported")
         with override_settings(ENABLE_ARRIENDO_ITEM_SHADOW_READ=True):
-            self.client.get(self.url)
-            self.assertEqual([self.client.get(url).json() for url in urls], before)
             rental_data = self.client.get(f"/arriendos/{shadow_only.pk}").data
             self.assertEqual(rental_data["items_sombra"], [{"id": shadow_only.items.get().pk,
                                                           "maquinaria_id": self.machine.pk}])
         self.client.force_authenticate(self.ordinary)
-        self.assertEqual(self.client.get("/maquinarias").status_code, 200)
-        self.assertEqual(self.client.get(f"/maquinarias/{self.machine.pk}").status_code, 200)
+        self.assertEqual(self.client.get("/maquinarias").status_code, 409)
+        self.assertEqual(self.client.get(f"/maquinarias/{self.machine.pk}").status_code, 409)
 
     @override_settings(ENABLE_ARRIENDO_ITEM_SHADOW_READ=True)
     def test_query_count_is_constant_as_participations_grow(self):

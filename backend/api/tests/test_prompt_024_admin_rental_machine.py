@@ -112,11 +112,7 @@ class AdminRentalMachineProtectionTests(TestCase):
                     self._payload(rental, maquinaria=self.other_machine.pk, estado="Suspendido"),
                 )
 
-                self.assertEqual(response.status_code, 200)
-                self.assertContains(
-                    response,
-                    "Los ítems existentes no coinciden de forma singular con la FK legacy; no se modificó la cabecera.",
-                )
+                self.assertEqual(response.status_code, 403)
                 self.assert_rental_unchanged(rental, machine_id=self.machine.pk)
                 self.assertEqual(
                     list(

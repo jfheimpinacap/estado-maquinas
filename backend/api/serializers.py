@@ -110,6 +110,8 @@ class MaquinariaSerializer(serializers.ModelSerializer):
 
     # ---------- fields calculados ----------
     def get_obra(self, obj):
+        if hasattr(obj, "legacy_work"):
+            return obj.legacy_work if obj.legacy_work is not None else "Bodega"
         arriendo_activo = obj.arriendos.filter(estado="Activo").select_related("obra").order_by('-fecha_inicio').first()
         if arriendo_activo and arriendo_activo.obra:
             return arriendo_activo.obra.nombre

@@ -181,7 +181,7 @@ class DirectSingularRentalWriteTests(TestCase):
             {"maquinaria": self.machine.pk, "estado": "Suspendido"},
             format="json",
         )
-        self.assertEqual(response.status_code, 400, response.data)
+        self.assertEqual(response.status_code, 409, response.data)
         rental.refresh_from_db()
         self.assertEqual(rental.estado, "Activo")
 
