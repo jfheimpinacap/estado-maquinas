@@ -1,4 +1,4 @@
-"""Read-only validation for the proposed internal multi-machine ALTA contract."""
+"""Validation and experimental atomic creation of internal multi-machine ALTA records."""
 
 from dataclasses import dataclass
 from datetime import date
@@ -7,10 +7,10 @@ import re
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import DecimalValidator
-from django.db import connection
+from django.db import connection, transaction
 from rest_framework.exceptions import ValidationError
 
-from api.models import Arriendo, Cliente, Maquinaria, Obra
+from api.models import Arriendo, ArriendoItem, Cliente, Maquinaria, Obra, OrdenTrabajo
 
 
 @dataclass(frozen=True)
@@ -94,7 +94,7 @@ def validate_multi_machine_alta_payload(payload: object) -> ValidatedMultiMachin
     Returns frozen dataclasses with Cliente/Obra instances, date/Decimal common
     conditions and a tuple of Maquinaria instances in ascending PK order. This
     is not an HTTP response or a write command. Existence is only a read-time
-    check: a future writer must revalidate references inside its transaction.
+    check: the writer revalidates references inside its transaction.
     """
     _validate_object(payload, {"cliente_id", "obra_id", "condiciones_comunes", "lineas"})
     customer_id = _validate_pk(payload["cliente_id"], Cliente, ("cliente_id",))
@@ -149,3 +149,43 @@ def validate_multi_machine_alta_payload(payload: object) -> ValidatedMultiMachin
         condiciones_comunes=MultiMachineAltaConditions(start, end, period, rate),
         maquinarias=machines,
     )
+
+
+@dataclass(frozen=True)
+class CreatedMultiMachineAlta:
+    """Persisted rental, work order and items in ascending machine PK order."""
+
+    arriendo: Arriendo
+    orden_trabajo: OrdenTrabajo
+    items: tuple[ArriendoItem, ...]
+
+
+@transaction.atomic
+def create_multi_machine_alta(payload: object) -> CreatedMultiMachineAlta:
+    """Resolve the original payload and create the entire experimental ALTA atomically."""
+    selection = validate_multi_machine_alta_payload(payload)
+    conditions = selection.condiciones_comunes
+    representative = selection.maquinarias[0]
+    rental = Arriendo.objects.create(
+        cliente=selection.cliente, obra=selection.obra, maquinaria=representative,
+        fecha_inicio=conditions.fecha_inicio, fecha_termino=conditions.fecha_termino,
+        periodo=conditions.periodo, tarifa=conditions.tarifa, estado="Activo",
+    )
+    items = []
+    lines = []
+    for machine in selection.maquinarias:
+        item = ArriendoItem.objects.create(arriendo=rental, maquinaria=machine)
+        items.append(item)
+        lines.append({
+            "maquinaria_id": item.maquinaria_id,
+            "arriendo_item_id": item.pk,
+            "serie": machine.serie,
+        })
+
+    order = OrdenTrabajo.objects.create(
+        arriendo=rental, cliente=selection.cliente, maquinaria=representative,
+        tipo="ALTA", estado="PEND", tipo_comercial="A", es_facturable=False,
+        obra_nombre=selection.obra.nombre, direccion=selection.obra.direccion,
+        detalle_lineas=lines, monto_neto=None, monto_iva=None, monto_total=None,
+    )
+    return CreatedMultiMachineAlta(rental, order, tuple(items))

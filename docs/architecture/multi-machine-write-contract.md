@@ -387,8 +387,25 @@ Los errores usan `ValidationError` de DRF asociados al campo, con índices de
 línea cuando corresponde. Los tipos y rangos se validan antes de consultar;
 las máquinas se resuelven en lote, sin exigir serie.
 
-Todavía no hay escritor plural, endpoint, flag nuevo ni activación. Este componente
-no garantiza disponibilidad, exclusividad, idempotencia ni vigencia futura de
-las referencias: el escritor deberá revalidarlas en su transacción. Solo valida
-la tarifa recibida; duración, `cantidadPeriodo`, flete, IVA y totales no se calculan.
-Las convenciones comerciales propuestas en la sección 4 siguen pendientes.
+El validador comprueba las referencias en el momento de la consulta.
+
+## 11. Escritor interno experimental del Prompt 031
+
+`create_multi_machine_alta(payload: object) -> CreatedMultiMachineAlta` recibe
+la entrada original. Una transacción abarca la validación del 030, la creación
+de una cabecera activa con las condiciones comunes, un ítem por maquinaria y
+una OT ALTA pendiente, de arriendo y sin facturación. Un fallo revierte el
+conjunto y los errores internos se propagan. El resultado contiene `arriendo`,
+`orden_trabajo` e `items`, una tupla ordenada por PK de maquinaria.
+Ambas FKs legacy apuntan a la menor PK seleccionada.
+
+La OT conserva en `detalle_lineas`, en el mismo orden, solo `maquinaria_id`,
+`arriendo_item_id` y la `serie` consultada (admite null). Los IDs identifican
+la participación recién persistida. La tarifa común queda en la cabecera.
+Los tres montos de la OT quedan en null. Duración, cantidad, flete, IVA y
+totales siguen pendientes según las propuestas de la sección 4.
+
+Solo los tests usan el escritor. No hay endpoint, flag nuevo ni uso operacional.
+Antes de exponerlo siguen pendientes las protecciones API/Admin y las
+adaptaciones de lectores y operaciones legacy de la sección 6. La atomicidad
+no garantiza disponibilidad, exclusividad concurrente ni idempotencia.
