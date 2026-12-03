@@ -1,7 +1,7 @@
 # backend/api/views.py
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Q, Case, When, IntegerField, F, Value, Exists, OuterRef, Prefetch
+from django.db.models import Q, Case, When, IntegerField, F, Value, Exists, OuterRef, Prefetch, Subquery
 from django.db.models.functions import Replace
 from django.contrib.auth import authenticate
 from django.contrib.auth.models import User
@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from rest_framework import viewsets, status
 from rest_framework.decorators import api_view, permission_classes, action
-from rest_framework.exceptions import MethodNotAllowed
+from rest_framework.exceptions import APIException, MethodNotAllowed, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -34,12 +34,36 @@ from .permissions import (
     IsStaffOrSuperUser,
     IsSuperUserOnly,
 )
+from .services.legacy_compatibility import MESSAGE, incompatible_rental_ids, rentals_for_machines
 from .services.rental_writes import (
     create_singular_rental_with_item,
     create_singular_rental_with_item_and_order,
     validate_order_line_series,
     validate_singular_machine_selection,
 )
+
+class MultiMachineConflict(APIException):
+    status_code = 409
+    default_detail = {"code": "multi_machine_not_supported", "detail": MESSAGE}
+
+
+def require_singular(rentals):
+    if incompatible_rental_ids(rentals):
+        raise MultiMachineConflict()
+
+
+def reject_plural_fields(data, fields):
+    errors = {key: ["Campo no admitido por la ruta singular."] for key in fields if key in data}
+    if errors:
+        raise ValidationError(errors)
+
+
+def reject_snapshot_ids(lines):
+    if isinstance(lines, list):
+        for line in lines:
+            if isinstance(line, dict):
+                reject_plural_fields(line, ("maquinaria_id", "arriendo_item_id"))
+
 
 MAX_FAILED = 5
 
@@ -221,6 +245,12 @@ class MaquinariaViewSet(CriticalEntityViewSet):
     queryset = Maquinaria.objects.all()
     serializer_class = MaquinariaSerializer
 
+    def get_object(self):
+        machine = super().get_object()
+        if self.action in ("retrieve", "update", "partial_update"):
+            require_singular(rentals_for_machines(Maquinaria.objects.filter(pk=machine.pk)))
+        return machine
+
     def list(self, request, *args, **kwargs):
         q = (request.GET.get("query") or "").strip()
         qs = self.get_queryset()
@@ -241,6 +271,9 @@ class MaquinariaViewSet(CriticalEntityViewSet):
                 .order_by("-serie_match", "marca", "modelo")
             )
 
+        require_singular(rentals_for_machines(qs))
+        active = Arriendo.objects.filter(maquinaria_id=OuterRef("pk"), estado="Activo").order_by("-fecha_inicio")
+        qs = qs.annotate(legacy_work=Subquery(active.values("obra__nombre")[:1]))
         serializer = self.get_serializer(qs, many=True)
         return Response(serializer.data)
 
@@ -289,20 +322,18 @@ class MaquinariaViewSet(CriticalEntityViewSet):
         except Maquinaria.DoesNotExist:
             return Response({"detail": "Maquinaria no encontrada"}, status=404)
 
+        require_singular(rentals_for_machines(Maquinaria.objects.filter(pk=maq.pk)))
         arriendos = (
             Arriendo.objects.filter(maquinaria=maq)
             .select_related("obra")
-            .prefetch_related("documentos")
+            .prefetch_related(Prefetch("documentos", queryset=Documento.objects.order_by("-fecha_emision", "-pk")[:1],
+                                      to_attr="latest_docs"))
             .order_by("-fecha_inicio", "-id")
         )
 
         historial = []
         for arr in arriendos:
-            doc = (
-                arr.documentos.all()
-                .order_by("-fecha_emision", "-id")
-                .first()
-            )
+            doc = next(iter(arr.latest_docs), None)
             doc_label = (
                 f"{doc.get_tipo_display()} {doc.numero}" if doc else "—"
             )
@@ -360,6 +391,17 @@ class ArriendoViewSet(CriticalEntityViewSet):
     queryset = Arriendo.objects.all()
     serializer_class = ArriendoSerializer
 
+    def list(self, request, *args, **kwargs):
+        if not settings.ENABLE_ARRIENDO_ITEM_SHADOW_READ:
+            require_singular(self.filter_queryset(self.get_queryset()))
+        return super().list(request, *args, **kwargs)
+
+    def get_object(self):
+        rental = super().get_object()
+        if self.action != "retrieve" or not settings.ENABLE_ARRIENDO_ITEM_SHADOW_READ:
+            require_singular(Arriendo.objects.filter(pk=rental.pk))
+        return rental
+
     def get_queryset(self):
         queryset = super().get_queryset()
         if (
@@ -372,6 +414,8 @@ class ArriendoViewSet(CriticalEntityViewSet):
         return queryset
 
     def create(self, request, *args, **kwargs):
+        reject_plural_fields(request.data, ("cliente_id", "obra_id", "condiciones_comunes", "lineas",
+                                           "maquinaria_id", "arriendo_item_id", "detalle_lineas"))
         raw_requested = request.data.get("crear_arriendo_item", False)
         if raw_requested is False:
             try:
@@ -479,6 +523,19 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
     )
 
 
+    def get_object(self):
+        order = super().get_object()
+        if order.arriendo_id:
+            require_singular(Arriendo.objects.filter(pk=order.arriendo_id))
+        return order
+
+    def perform_update(self, serializer):
+        rental = serializer.validated_data.get("arriendo")
+        if rental:
+            require_singular(Arriendo.objects.filter(pk=rental.pk))
+        reject_snapshot_ids(serializer.validated_data.get("detalle_lineas"))
+        super().perform_update(serializer)
+
     def _has_emitted_documents(self, ot):
         document_ids = {doc_id for doc_id in (ot.guia_id, ot.factura_id) if doc_id}
         if not document_ids:
@@ -572,6 +629,9 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
     def create(self, request, *args, **kwargs):
         data = request.data or {}
 
+        reject_plural_fields(data, ("cliente_id", "obra_id", "condiciones_comunes", "arriendo_item_id", "maquinaria_id"))
+        reject_snapshot_ids(data.get("detalle_lineas"))
+        reject_snapshot_ids(data.get("lineas"))
         tipo_raw = (data.get("tipo") or "ALTA").upper()
         tipo = "RETI" if tipo_raw == "RETIRO" else tipo_raw
 
@@ -639,6 +699,7 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
                     {"detail": f"Arriendo asociado (id={arriendo_id}) no encontrado."},
                     status=400,
                 )
+            require_singular(Arriendo.objects.filter(pk=arr.pk))
             if arr.maquinaria_id:
                 maquinaria_principal = arr.maquinaria
 
@@ -893,6 +954,7 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
                 factura__isnull=True,
             )
 
+        require_singular(Arriendo.objects.filter(pk__in=qs.values("arriendo_id")))
         qs = qs.order_by("-fecha_creacion")
         page = self.paginate_queryset(qs)
         if page is not None:
@@ -1125,9 +1187,20 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
     def estado_arriendos(self, request):
         q = (request.GET.get("query") or "").strip()
 
+        candidates = _active_rentals()
+        if q:
+            matches = Maquinaria.objects.filter(Q(marca__icontains=q) | Q(modelo__icontains=q) | Q(serie__icontains=q))
+            candidates = candidates.filter(Q(cliente__razon_social__icontains=q) | Q(cliente__rut__icontains=q)
+                                           | Q(pk__in=rentals_for_machines(matches)))
+        require_singular(candidates)
         arr_qs = (
             _active_rentals().select_related("cliente", "maquinaria", "obra")
-            .prefetch_related("documentos", "ordenes")
+            .prefetch_related(
+                Prefetch("documentos", queryset=Documento.objects.order_by("-fecha_emision", "-pk"),
+                         to_attr="recent_docs"),
+                Prefetch("ordenes", queryset=OrdenTrabajo.objects.select_related("guia", "factura")
+                         .order_by("-fecha_creacion", "-pk")[:1], to_attr="latest_orders"),
+            )
             .filter(maquinaria_id__isnull=False)
         )
 
@@ -1153,24 +1226,24 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
 
         filas = []
         for arr in arr_qs.order_by("id"):
-            if not arr.documentos.exists():
+            if not arr.recent_docs:
                 continue
 
-            ot = arr.ordenes.all().order_by("-fecha_creacion", "-id").first()
+            ot = next(iter(arr.latest_orders), None)
 
             # ✅ preferimos lo que está asociado a la OT (consistencia con toasts)
             gd = ot.guia if ot and ot.guia_id else (
-                arr.documentos.filter(tipo="GD", es_retiro=False).order_by("fecha_emision", "id").last()
+                next((doc for doc in arr.recent_docs if doc.tipo == "GD" and not doc.es_retiro), None)
             )
             fact = ot.factura if ot and ot.factura_id else (
-                arr.documentos.filter(tipo="FACT").order_by("fecha_emision", "id").last()
+                next((doc for doc in arr.recent_docs if doc.tipo == "FACT"), None)
             )
 
             if not gd and not fact:
                 # no hay nada relevante que mostrar
                 continue
 
-            ultimo_mov = gd or fact or arr.documentos.order_by("fecha_emision", "id").last()
+            ultimo_mov = gd or fact
             if not ultimo_mov:
                 continue
 
@@ -1227,17 +1300,24 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"], url_path="estado-bodega")
     def estado_bodega(self, request):
         q = (request.GET.get("query") or "").strip()
-        active_rental = _active_rentals().filter(maquinaria_id=OuterRef("pk"))
-        maq_qs = (
-            Maquinaria.objects.filter(estado__iexact="Disponible")
-            .annotate(_has_active_rental=Exists(active_rental))
-            .filter(_has_active_rental=False)
-        )
-
+        candidates = Maquinaria.objects.filter(estado__iexact="Disponible")
         if q:
-            maq_qs = maq_qs.filter(
-                Q(marca__icontains=q) | Q(modelo__icontains=q) | Q(serie__icontains=q)
-            )
+            candidates = candidates.filter(Q(marca__icontains=q) | Q(modelo__icontains=q) | Q(serie__icontains=q))
+        require_singular(rentals_for_machines(candidates))
+        active_rental = _active_rentals().filter(maquinaria_id=OuterRef("pk"))
+        latest_rental = Arriendo.objects.filter(maquinaria_id=OuterRef("pk")).order_by("-fecha_inicio", "-pk")
+        latest_docs = Documento.objects.filter(arriendo__maquinaria_id=OuterRef("pk")).order_by("-fecha_emision", "-pk")
+        maq_qs = candidates.filter(~Exists(active_rental)).annotate(
+            last_work=Subquery(latest_rental.values("obra__nombre")[:1]),
+            return_id=Subquery(latest_docs.filter(tipo="GD", es_retiro=True).values("pk")[:1]),
+            invoice_id=Subquery(latest_docs.filter(tipo="FACT").values("pk")[:1]),
+        ).order_by("marca", "modelo", "serie")
+        documents = Documento.objects.filter(
+            Q(pk__in=maq_qs.values("return_id")) | Q(pk__in=maq_qs.values("invoice_id"))
+        ).prefetch_related(
+            Prefetch("ot_guias", queryset=OrdenTrabajo.objects.order_by("-fecha_creacion", "-pk")[:1],
+                     to_attr="latest_orders")
+        ).in_bulk()
 
         def _label(doc):
             if not doc:
@@ -1251,41 +1331,19 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
             return f"{pref}{doc.numero}"
 
         filas = []
-        for maq in maq_qs.order_by("marca", "modelo", "serie"):
-            arr_last = (
-                Arriendo.objects.filter(maquinaria=maq)
-                .select_related("obra", "cliente")
-                .order_by("-fecha_inicio", "-id")
-                .first()
-            )
-
-            gd_retiro = (
-                Documento.objects.filter(arriendo__maquinaria=maq, tipo="GD", es_retiro=True)
-                .order_by("fecha_emision", "id")
-                .last()
-            )
-
+        for maq in maq_qs:
+            gd_retiro = documents.get(maq.return_id)
+            fact = documents.get(maq.invoice_id)
             doc_label = _label(gd_retiro)
             doc_fecha = gd_retiro.fecha_emision if gd_retiro else None
             doc_numero = gd_retiro.numero if gd_retiro else None
             doc_tipo = gd_retiro.tipo if gd_retiro else None
 
-            fact = (
-                Documento.objects.filter(arriendo__maquinaria=maq, tipo="FACT")
-                .order_by("fecha_emision", "id")
-                .last()
-            )
             factura_label = _label(fact) if fact else ""
             factura_numero = fact.numero if fact else None
             factura_fecha = fact.fecha_emision if fact else None
 
-            ot_retiro = (
-                OrdenTrabajo.objects.filter(guia=gd_retiro)
-                .order_by("-fecha_creacion", "-id")
-                .first()
-                if gd_retiro
-                else None
-            )
+            ot_retiro = next(iter(gd_retiro.latest_orders), None) if gd_retiro else None
             if ot_retiro:
                 pref_ot = ot_retiro.tipo_comercial or (ot_retiro.tipo[:1] if ot_retiro.tipo else "OT")
                 folio_ot = f"{pref_ot}{str(ot_retiro.id).zfill(4)}"
@@ -1300,9 +1358,7 @@ class OrdenTrabajoViewSet(viewsets.ModelViewSet):
                 ot_tipo = ""
                 ot_id = None
 
-            obra_nombre = ""
-            if arr_last and arr_last.obra_id:
-                obra_nombre = arr_last.obra.nombre
+            obra_nombre = maq.last_work or ""
 
             filas.append(
                 {

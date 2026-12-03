@@ -1,8 +1,11 @@
 from django import forms
+from django.core.exceptions import PermissionDenied
+from django.db.models import Exists, OuterRef, Q, Subquery
 from django.contrib import admin
 from django.contrib.auth.models import User, Group
 from django.contrib.auth.admin import UserAdmin, GroupAdmin
 
+from .services.legacy_compatibility import MESSAGE, incompatible_rental_ids, rental_is_incompatible, rentals_for_machines
 from .admin_site import admin_site
 from .models import (
     Cliente, Maquinaria, Obra, Arriendo,
@@ -65,7 +68,18 @@ class NoCriticalDeletionAdminMixin:
         return actions
 
 
-class MaquinariaAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+class RentalNavigationMixin:
+    """Block singular inlines that would display incomplete rental coverage."""
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        obj = self.get_object(request, object_id)
+        if obj and self.has_view_or_change_permission(request, obj):
+            if incompatible_rental_ids(self.related_rentals(obj)):
+                raise PermissionDenied(MESSAGE)
+        return super().change_view(request, object_id, form_url, extra_context)
+
+
+class MaquinariaAdmin(RentalNavigationMixin, NoCriticalDeletionAdminMixin, admin.ModelAdmin):
     list_display = ("marca", "modelo", "serie", "categoria", "estado", "obra_actual", "anio")
     list_filter = ("categoria", "estado", "anio")
     search_fields = ("serie", "marca", "modelo")
@@ -77,13 +91,30 @@ class MaquinariaAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
         ("Estado", {"fields": ("estado",)}),
     )
 
+    def related_rentals(self, obj):
+        return rentals_for_machines(Maquinaria.objects.filter(pk=obj.pk))
+
+    def get_queryset(self, request):
+        machines = super().get_queryset(request)
+        blocked = incompatible_rental_ids(rentals_for_machines(machines))
+        affected = Arriendo.objects.filter(pk__in=blocked).filter(
+            Q(maquinaria_id=OuterRef("pk")) | Q(items__maquinaria_id=OuterRef("pk"))
+        )
+        current = Arriendo.objects.filter(maquinaria_id=OuterRef("pk"), estado="Activo").order_by("-fecha_inicio", "-pk")
+        return machines.annotate(incompatible=Exists(affected), current_work=Subquery(current.values("obra__nombre")[:1]))
+
     @admin.display(description="Obra actual")
     def obra_actual(self, obj):
-        arr = obj.arriendos.filter(estado="Activo").select_related("obra").order_by('-fecha_inicio', '-id').first()
-        return arr.obra.nombre if arr and arr.obra_id else "Bodega"
+        if obj.incompatible:
+            return MESSAGE
+        return obj.current_work if obj.current_work is not None else "Bodega"
 
 
-class ClienteAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+class ClienteAdmin(RentalNavigationMixin, NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+    def related_rentals(self, obj):
+        return Arriendo.objects.filter(cliente=obj)
+
+
     list_display = ("razon_social", "rut", "telefono", "correo_electronico", "forma_pago")
     search_fields = ("razon_social", "rut")
     list_filter = ("forma_pago",)
@@ -91,14 +122,40 @@ class ClienteAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
     ordering = ("razon_social",)
 
 
-class ObraAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+class ObraAdmin(RentalNavigationMixin, NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+    def related_rentals(self, obj):
+        return Arriendo.objects.filter(obra=obj)
+
+
     list_display = ("nombre", "contacto_nombre", "contacto_telefono", "contacto_email", "direccion")
     search_fields = ("nombre", "contacto_email")
     inlines = (ArriendoInlineForObra,)
     ordering = ("nombre",)
 
 
-class ArriendoAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+class SingularRentalAdminMixin:
+    @admin.display(description="Maquinaria")
+    def legacy_machine(self, obj):
+        return MESSAGE if obj.incompatible else obj.maquinaria
+
+    def get_queryset(self, request):
+        rows = super().get_queryset(request)
+        field = "pk" if self.model is Arriendo else "arriendo_id"
+        blocked = incompatible_rental_ids(Arriendo.objects.filter(pk__in=rows.values(field)))
+        return rows.select_related("maquinaria").annotate(
+            incompatible=Exists(Arriendo.objects.filter(pk__in=blocked, pk=OuterRef(field)))
+        )
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj and obj.incompatible:
+            return tuple(field.name for field in self.model._meta.fields)
+        return super().get_readonly_fields(request, obj)
+
+    def has_change_permission(self, request, obj=None):
+        return super().has_change_permission(request, obj) and not (obj and obj.incompatible)
+
+
+class ArriendoAdmin(SingularRentalAdminMixin, NoCriticalDeletionAdminMixin, admin.ModelAdmin):
     class ArriendoChangeForm(forms.ModelForm):
         class Meta:
             model = Arriendo
@@ -130,7 +187,7 @@ class ArriendoAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
             return maquinaria
 
     form = ArriendoChangeForm
-    list_display = ("id", "maquinaria", "cliente", "obra", "fecha_inicio", "fecha_termino", "periodo", "tarifa", "estado")
+    list_display = ("id", "legacy_machine", "cliente", "obra", "fecha_inicio", "fecha_termino", "periodo", "tarifa", "estado")
     list_filter = ("estado", "periodo", "obra")
     search_fields = ("maquinaria__serie", "cliente__razon_social", "obra__nombre")
     autocomplete_fields = ("maquinaria", "cliente", "obra")
@@ -154,8 +211,25 @@ class DocumentoAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
         return False
 
 
-class OrdenTrabajoAdmin(NoCriticalDeletionAdminMixin, admin.ModelAdmin):
-    list_display = ("id", "tipo", "estado", "cliente", "maquinaria", "es_facturable", "factura", "guia", "fecha_creacion")
+class OrdenTrabajoAdmin(SingularRentalAdminMixin, NoCriticalDeletionAdminMixin, admin.ModelAdmin):
+    class OrderForm(forms.ModelForm):
+        def clean_arriendo(self):
+            rental = self.cleaned_data.get("arriendo")
+            if rental and rental_is_incompatible(rental.pk):
+                raise forms.ValidationError(MESSAGE)
+            return rental
+
+        def clean_detalle_lineas(self):
+            lines = self.cleaned_data.get("detalle_lineas")
+            if isinstance(lines, list) and any(
+                isinstance(line, dict) and ("arriendo_item_id" in line or "maquinaria_id" in line)
+                for line in lines
+            ):
+                raise forms.ValidationError("La captura de IDs está reservada al escritor interno.")
+            return lines
+
+    form = OrderForm
+    list_display = ("id", "tipo", "estado", "cliente", "legacy_machine", "es_facturable", "factura", "guia", "fecha_creacion")
     list_filter = ("tipo", "estado", "es_facturable")
     search_fields = ("cliente__razon_social", "maquinaria__serie")
     autocomplete_fields = ("cliente", "maquinaria", "arriendo", "factura", "guia")
